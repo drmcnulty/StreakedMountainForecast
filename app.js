@@ -1,0 +1,660 @@
+'use strict';
+/*
+ * Streaked Mountain Paragliding Forecast
+ * Static, no-backend app. Data sources:
+ *   - National Weather Service API (api.weather.gov): surface wind, cloud base,
+ *     precip/thunder probabilities, curated gust text.
+ *   - Open-Meteo (api.open-meteo.com, CORS-enabled, no API key): winds aloft from
+ *     hourly pressure-level forecasts (925 hPa and 850 hPa), interpolated to the
+ *     target altitudes above the launch site.
+ *
+ * IMPORTANT MODELING NOTE
+ * aviationweather.gov winds-aloft products do not allow cross-origin requests, so a
+ * static site cannot call them. Instead, winds at 1000/2000/3000 ft AGL come from
+ * Open-Meteo: wind speed is interpolated linearly between the 925 hPa and 850 hPa
+ * surfaces (whose actual heights are provided hourly by the API), and direction is
+ * vector-averaged so wrap-around at 0°/360° is handled. If the Open-Meteo fetch
+ * fails, the app falls back to a boundary-layer power-law profile estimated from the
+ * NWS surface wind (direction held constant with height). All thresholds, altitudes,
+ * the launch elevation and the power-law exponent are tunable below.
+ */
+
+// ---------------------------------------------------------------------------
+// CONFIGURATION (all tunable)
+// ---------------------------------------------------------------------------
+const CONFIG = {
+  lat: 44.245,
+  lon: -70.417,
+  pointUrl: 'https://api.weather.gov/points/44.245,-70.417',
+  forecastHours: 72,           // horizon to evaluate (3 days)
+
+  // Launch site elevation MSL (feet). AGL targets are converted to MSL for the
+  // Open-Meteo pressure-level interpolation.
+  launchElevFt: 1800,
+
+  // Open-Meteo winds aloft: hourly winds at 925/850 hPa plus the geopotential height
+  // of each surface, interpolated to CONFIG.altitudesFt above launchElevFt, plus 10 m
+  // gusts for the additional gust check (condition 8).
+  // CORS-enabled, no API key; speeds requested directly in knots; times in UTC.
+  openMeteoUrl: 'https://api.open-meteo.com/v1/forecast' +
+    '?latitude=44.245&longitude=-70.417' +
+    '&hourly=wind_speed_925hPa,wind_direction_925hPa,wind_speed_850hPa,wind_direction_850hPa,' +
+    'geopotential_height_925hPa,geopotential_height_850hPa,wind_gusts_10m' +
+    '&wind_speed_unit=kn&forecast_days=4&timezone=UTC',
+
+  // Wind altitudes, in feet ABOVE GROUND LEVEL (AGL).
+  altitudesFt: { low: 1000, target: 2000, high: 3000 },
+
+  // Wind thresholds (knots).
+  windTargetMinKt: 9,          // condition 1: wind at 2000 ft >= this
+  windTargetMaxKt: 13,         // condition 1: wind at 2000 ft <= this
+  windSurfaceMaxKt: 8,         // condition 2: ground-level wind < this
+
+  // Direction (meteorological "from" direction, degrees).
+  swCenterDeg: 225,            // Southwest
+  swToleranceDeg: 30,          // condition 1: wind at the TARGET altitude (2000 ft)
+  swToleranceOuterDeg: 45,     // condition 3: wind at the levels below/above (1000/3000 ft)
+
+  // Cloud base (condition 7), feet AGL.
+  minCloudBaseFt: 2500,
+
+  // Precipitation (condition 5): fail if PoP >= this percent OR precip in weather.
+  maxPrecipProbPct: 20,
+  // Thunder (condition 6): fail if thunder probability > this OR thunder in weather.
+  maxThunderProbPct: 0,
+
+  // Boundary-layer power-law wind profile: V(z) = V_ref * (z/z_ref)^alpha
+  powerLawAlpha: 0.14,         // open/rural terrain; raise (~0.3) for sheltered/forested
+  powerLawZ0Meters: 10,        // reference height of the NWS surface wind (10 m)
+
+  // Daylight (condition 4): allow up to this many minutes after sunset.
+  daylightExtensionMin: 30,
+
+  // Gusts (condition 8): if the forecast reports any wind gusts, that hour is not flyable.
+  // Two signals are combined:
+  //   1. The curated NWS forecast product (windGust field / "gusts" text), which is only
+  //      present when gusts are actually forecast. The raw NWS gridpoint windGust field
+  //      is a model artifact (always high) and is intentionally NOT used.
+  //   2. Open-Meteo's model gusts (wind_gusts_10m), which are also a raw model field and
+  //      therefore only block when they reach CONFIG.omGustBlockKt.
+  gustBlocksFlight: true,
+
+  // Open-Meteo model gust threshold (knots): gusts at or above this block a flight.
+  // Raise it if model gusts prove too trigger-happy; set to Infinity to disable.
+  omGustBlockKt: 15,
+};
+
+// ---------------------------------------------------------------------------
+// Unit & geometry helpers
+// ---------------------------------------------------------------------------
+const FT_TO_M = 0.3048;
+const ftToM = (ft) => ft * FT_TO_M;
+const mToFt = (m) => m / FT_TO_M;
+const kmhToKt = (kmh) => kmh / 1.852;
+
+function normalizeDeg(d) { return ((d % 360) + 360) % 360; }
+function angleDiff(a, b) {
+  let d = Math.abs(normalizeDeg(a) - normalizeDeg(b)) % 360;
+  return d > 180 ? 360 - d : d;
+}
+function withinTolerance(dir, center, tol) {
+  if (dir == null || isNaN(dir)) return false;
+  return angleDiff(dir, center) <= tol;
+}
+
+// 16-point compass rose, starting at N and going clockwise in 22.5° steps.
+const COMPASS_16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                    'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+
+// Convert a degrees bearing to a cardinal/intercardinal/secondary-intercardinal string.
+function degToCompass(deg) {
+  if (deg == null || isNaN(deg)) return null;
+  return COMPASS_16[Math.round(normalizeDeg(deg) / 22.5) % 16];
+}
+
+// Power-law extrapolation of wind speed to a height (meters AGL).
+function powerLawWind(surfaceKt, heightM) {
+  if (surfaceKt == null || isNaN(surfaceKt)) return null;
+  if (heightM <= CONFIG.powerLawZ0Meters) return surfaceKt;
+  return surfaceKt * Math.pow(heightM / CONFIG.powerLawZ0Meters, CONFIG.powerLawAlpha);
+}
+
+// ---------------------------------------------------------------------------
+// Open-Meteo winds aloft (pressure-level interpolation)
+// ---------------------------------------------------------------------------
+// Interpolate wind between two pressure levels to a target MSL altitude (meters).
+// Speed is linear in height; direction is vector-averaged so the 0°/360° wrap-around
+// is handled. z1/z2 are the geopotential heights of the two surfaces (z1 lower).
+function interpLevelWind(z1, v1, d1, z2, v2, d2, zTargetM) {
+  if (v1 == null || isNaN(v1) || v2 == null || isNaN(v2)) return null;
+  let f = 0.5;
+  if (z1 != null && !isNaN(z1) && z2 != null && !isNaN(z2) && z2 !== z1) {
+    f = (zTargetM - z1) / (z2 - z1);
+    f = Math.max(0, Math.min(1, f)); // clamp: target outside the layer uses nearest surface
+  }
+  const speed = v1 + f * (v2 - v1);
+  let dir;
+  if (d1 == null || isNaN(d1)) dir = d2;
+  else if (d2 == null || isNaN(d2)) dir = d1;
+  else if (f === 0) dir = d1;       // exact endpoints: avoid float noise in vector average
+  else if (f === 1) dir = d2;
+  else {
+    const r1 = d1 * Math.PI / 180, r2 = d2 * Math.PI / 180;
+    const u = (1 - f) * Math.sin(r1) + f * Math.sin(r2);
+    const w = (1 - f) * Math.cos(r1) + f * Math.cos(r2);
+    dir = normalizeDeg(Math.atan2(u, w) * 180 / Math.PI);
+  }
+  return { speed, dir };
+}
+
+// Hourly sampler over Open-Meteo UTC time strings ("2026-12-06T00:00").
+function makeOmSampler(times, values) {
+  const iv = [];
+  for (let i = 0; i < times.length; i++) {
+    const start = Date.parse(times[i] + ':00Z');
+    if (!isNaN(start)) iv.push({ start, end: start + 3600000, value: values ? values[i] : null });
+  }
+  iv.sort((a, b) => a.start - b.start);
+  return function (ts) {
+    for (const it of iv) {
+      if (ts >= it.start && ts < it.end) return it.value;
+    }
+    // Fallback: most recent value at or before ts (handles gaps at the start).
+    let last = null;
+    for (const it of iv) {
+      if (it.start <= ts) last = it.value; else break;
+    }
+    return last;
+  };
+}
+
+// Wire the Open-Meteo JSON into a function returning { speed (kt), dir (deg) }
+// at a given AGL altitude for a timestamp, or null when data is unavailable.
+function buildAloft(om) {
+  if (!om || !om.hourly || !Array.isArray(om.hourly.time)) return null;
+  const h = om.hourly;
+  const s = {
+    z925: makeOmSampler(h.time, h.geopotential_height_925hPa),
+    v925: makeOmSampler(h.time, h.wind_speed_925hPa),
+    d925: makeOmSampler(h.time, h.wind_direction_925hPa),
+    z850: makeOmSampler(h.time, h.geopotential_height_850hPa),
+    v850: makeOmSampler(h.time, h.wind_speed_850hPa),
+    d850: makeOmSampler(h.time, h.wind_direction_850hPa),
+  };
+  if (!s.v925 || !s.v850) return null;
+  const launchM = ftToM(CONFIG.launchElevFt);
+  return function (ts, ftAgl) {
+    const zTargetM = launchM + ftToM(ftAgl);
+    return interpLevelWind(s.z925(ts), s.v925(ts), s.d925(ts),
+                           s.z850(ts), s.v850(ts), s.d850(ts), zTargetM);
+  };
+}
+
+// Sampler for Open-Meteo 10 m wind gusts (knots — wind_speed_unit=kn applies to gusts too).
+function buildOmGustSampler(om) {
+  if (!om || !om.hourly || !Array.isArray(om.hourly.time) || !om.hourly.wind_gusts_10m) return null;
+  return makeOmSampler(om.hourly.time, om.hourly.wind_gusts_10m);
+}
+
+// ---------------------------------------------------------------------------
+// NWS time-series parsing (validTime = "ISOstart/ISO-duration")
+// ---------------------------------------------------------------------------
+function parseISODurationMs(dur) {
+  const m = dur.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/);
+  if (!m) return 0;
+  const days = +m[1] || 0, hours = +m[2] || 0, minutes = +m[3] || 0, seconds = parseFloat(m[4]) || 0;
+  return ((days * 24 + hours) * 3600 + minutes * 60 + seconds) * 1000;
+}
+
+// Build a function that returns the value valid at a given epoch-ms timestamp.
+function makeSampler(values) {
+  if (!Array.isArray(values)) return () => null;
+  const iv = values.map((v) => {
+    const parts = String(v.validTime).split('/');
+    const start = Date.parse(parts[0]);
+    let end;
+    const rest = parts[1] || '';
+    if (rest.startsWith('P')) end = start + parseISODurationMs(rest);
+    else end = Date.parse(rest);
+    return { start, end, value: v.value };
+  }).filter((x) => !isNaN(x.start)).sort((a, b) => a.start - b.start);
+
+  return function (ts) {
+    for (const it of iv) {
+      if (ts >= it.start && ts < it.end) return it.value;
+    }
+    // Fallback: most recent value at or before ts (handles gaps at the start).
+    let last = null;
+    for (const it of iv) {
+      if (it.start <= ts) last = it.value; else break;
+    }
+    return last;
+  };
+}
+
+// Flatten a NWS "weather" value into a list of {weather, attributes} items.
+function flattenWeather(weatherVal) {
+  const out = [];
+  if (!Array.isArray(weatherVal)) return out;
+  for (const grp of weatherVal) {
+    const items = Array.isArray(grp) ? grp : [grp];
+    for (const it of items) {
+      if (it && (it.weather || (Array.isArray(it.attributes) && it.attributes.length))) {
+        out.push({ weather: it.weather || '', attributes: it.attributes || [] });
+      }
+    }
+  }
+  return out;
+}
+
+const PRECIP_RE = /rain|snow|sleet|drizzle|shower|freezing|ice\s*pellet|graupel|hail/i;
+const THUNDER_RE = /thunder/i;
+
+// ---------------------------------------------------------------------------
+// Sunrise / sunset (NOAA solar position, ported from the public-domain SunCalc math)
+// ---------------------------------------------------------------------------
+const _rad = Math.PI / 180, _PI = Math.PI, _dayMs = 86400000, _J1970 = 2440588, _J2000 = 2451545;
+const _e = _rad * 23.4397;
+const _sin = Math.sin, _cos = Math.cos, _tan = Math.tan, _asin = Math.asin, _acos = Math.acos, _atan2 = Math.atan2;
+
+function _toDays(date) { return date.valueOf() / _dayMs - 0.5 + _J1970 - _J2000; }
+function _fromJulian(j) { return new Date((j + 0.5 - _J1970) * _dayMs); }
+function _julianCycle(d, lw) { return Math.round(d - 0.0009 - lw / (2 * _PI)); }
+function _approxTransit(Ht, lw, n) { return 0.0009 + (Ht + lw) / (2 * _PI) + n; }
+function _solarTransitJ(ds, M, L) { return _J2000 + ds + 0.0053 * _sin(M) - 0.0069 * _sin(2 * L); }
+function _solarMeanAnomaly(d) { return _rad * (357.5291 + 0.98560028 * d); }
+function _eclipticLongitude(M) {
+  const C = _rad * (1.9148 * _sin(M) + 0.02 * _sin(2 * M) + 0.0003 * _sin(3 * M));
+  const P = _rad * 102.9372;
+  return M + C + P + _PI;
+}
+function _declination(l, b) { return _asin(_sin(b) * _cos(_e) + _cos(b) * _sin(_e) * _sin(l)); }
+function _hourAngle(h, phi, dec) { return _acos(((_sin(h) - _sin(phi) * _sin(dec)) / (_cos(phi) * _cos(dec)))); }
+function _getSetJ(h, lw, phi, dec, n, M, L) {
+  const w = _hourAngle(h, phi, dec);
+  const a = _approxTransit(w, lw, n);
+  return _solarTransitJ(a, M, L);
+}
+
+// Returns { sunrise: Date, sunset: Date } for the calendar day containing `date`.
+// Uses the official zenith of 90.833 deg (includes refraction + solar disc).
+function getSunTimes(date, lat, lng) {
+  const lw = _rad * -lng, phi = _rad * lat, d = _toDays(date);
+  const n = _julianCycle(d, lw), ds = _approxTransit(0, lw, n);
+  const M = _solarMeanAnomaly(ds), L = _eclipticLongitude(M), dec = _declination(L, 0);
+  const Jnoon = _solarTransitJ(ds, M, L);
+  const h0 = (90 + 90.833) * _rad;
+  const Jset = _getSetJ(h0, lw, phi, dec, n, M, L);
+  const Jrise = Jnoon - (Jset - Jnoon);
+  return { sunrise: _fromJulian(Jrise), sunset: _fromJulian(Jset) };
+}
+
+const _sunCache = {};
+function sunTimesForTs(ts) {
+  const key = new Date(ts).toISOString().slice(0, 10); // UTC calendar day
+  if (_sunCache[key]) return _sunCache[key];
+  const noon = new Date(key + 'T12:00:00Z');
+  const t = getSunTimes(noon, CONFIG.lat, CONFIG.lon);
+  _sunCache[key] = t;
+  return t;
+}
+
+
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
+async function fetchJson(url) {
+  const headers = {};
+  if (typeof window === 'undefined') {
+    // Node test harness: NWS requires a User-Agent. Browsers send their own automatically.
+    headers['User-Agent'] = 'StreakedMountainForecast/1.0 (paragliding-forecast; contact: local)';
+  }
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
+  return res.json();
+}
+
+// Build a sampler that reports whether the curated NWS forecast advertises gusts for a
+// given time. NWS only includes a period.windGust field or "gusts" wording when gusts are
+// actually forecast, so presence == gusty. Returns { gusty, gustText } or null.
+function makeGustSampler(periods) {
+  if (!Array.isArray(periods)) return () => null;
+  const iv = periods.map((per) => {
+    const start = Date.parse(per.startTime);
+    const end = Date.parse(per.endTime);
+    let gustText = null;
+    if (per.windGust && String(per.windGust).trim()) gustText = String(per.windGust).trim();
+    else if (/gust/i.test(per.detailedForecast || '')) {
+      const m = String(per.detailedForecast).match(/gusts?[^.]*?(?:as high as\s*)?(\d+)\s*(mph|kt|km\/h)/i);
+      gustText = m ? (m[1] + ' ' + m[2]) : 'gusts';
+    }
+    return { start, end, gusty: !!gustText, gustText };
+  }).filter((x) => !isNaN(x.start)).sort((a, b) => a.start - b.start);
+
+  return function (ts) {
+    for (const it of iv) {
+      if (ts >= it.start && ts < it.end) return { gusty: it.gusty, gustText: it.gustText };
+    }
+    return null;
+  };
+}
+
+async function loadData() {
+  const point = await fetchJson(CONFIG.pointUrl);
+  const props = point.properties;
+  const gridUrl = props.forecastGridData;
+  const tz = props.timeZone || 'America/New_York';
+  const grid = await fetchJson(gridUrl);
+  const p = grid.properties;
+
+  // Curated 12-hour forecast is the reliable source for advertised gusts.
+  let gustSampler = () => null;
+  try {
+    const fc = await fetchJson(props.forecast);
+    if (fc.properties && Array.isArray(fc.properties.periods)) {
+      gustSampler = makeGustSampler(fc.properties.periods);
+    }
+  } catch (e) {
+    console.warn('Forecast (gust) fetch failed; gust check disabled:', e.message);
+  }
+
+  const samplers = {
+    windSpeed: makeSampler(p.windSpeed && p.windSpeed.values),
+    windDirection: makeSampler(p.windDirection && p.windDirection.values),
+    ceilingHeight: makeSampler(p.ceilingHeight && p.ceilingHeight.values),
+    skyCover: makeSampler(p.skyCover && p.skyCover.values),
+    weather: makeSampler(p.weather && p.weather.values),
+    precipProb: makeSampler(p.probabilityOfPrecipitation && p.probabilityOfPrecipitation.values),
+    thunderProb: makeSampler(p.probabilityOfThunder && p.probabilityOfThunder.values),
+    gust: gustSampler,
+  };
+
+  // Open-Meteo winds aloft + model gusts (real model data; CORS-enabled, no key).
+  let aloft = null;
+  let omGusts = null;
+  try {
+    const om = await fetchJson(CONFIG.openMeteoUrl);
+    aloft = buildAloft(om);
+    omGusts = buildOmGustSampler(om);
+    if (!aloft) console.warn('Open-Meteo response missing winds-aloft fields; using power-law fallback.');
+    if (!omGusts) console.warn('Open-Meteo response missing wind_gusts_10m; model-gust check disabled.');
+  } catch (e) {
+    console.warn('Open-Meteo fetch failed; using power-law winds-aloft fallback:', e.message);
+  }
+  samplers.aloft = aloft;       // evaluateHour/buildTimeline receive only `samplers`
+  samplers.omGusts = omGusts;
+
+  return { samplers, tz, gridUrl, validTimes: p.validTimes, aloft, omGusts };
+}
+
+// ---------------------------------------------------------------------------
+// Evaluate a single hour against all 7 conditions
+// ---------------------------------------------------------------------------
+function evaluateHour(ts, samplers) {
+  const surfaceKmh = samplers.windSpeed(ts);
+  const dir = samplers.windDirection(ts);
+  const surfaceKt = (surfaceKmh == null || isNaN(surfaceKmh)) ? null : kmhToKt(surfaceKmh);
+
+  // Winds aloft: real Open-Meteo pressure-level interpolation when available,
+  // otherwise the power-law estimate from the surface wind (direction held constant).
+  let vLow = null, vTgt = null, vHigh = null;
+  let dLow = dir, dTgt = dir, dHigh = dir;
+  let aloftUsed = false;
+  if (samplers.aloft) {
+    const lo = samplers.aloft(ts, CONFIG.altitudesFt.low);
+    const tg = samplers.aloft(ts, CONFIG.altitudesFt.target);
+    const hi = samplers.aloft(ts, CONFIG.altitudesFt.high);
+    if (lo && tg && hi) {
+      vLow = lo.speed; dLow = lo.dir;
+      vTgt = tg.speed; dTgt = tg.dir;
+      vHigh = hi.speed; dHigh = hi.dir;
+      aloftUsed = true;
+    }
+  }
+  if (!aloftUsed) {
+    const aLow = ftToM(CONFIG.altitudesFt.low);
+    const aTgt = ftToM(CONFIG.altitudesFt.target);
+    const aHigh = ftToM(CONFIG.altitudesFt.high);
+    vLow = powerLawWind(surfaceKt, aLow);
+    vTgt = powerLawWind(surfaceKt, aTgt);
+    vHigh = powerLawWind(surfaceKt, aHigh);
+  }
+
+  // Cloud base
+  const ceilM = samplers.ceilingHeight(ts);
+  const cloudBaseFt = (ceilM == null || isNaN(ceilM)) ? null : mToFt(ceilM);
+  const skyCover = samplers.skyCover(ts);
+
+  // Precip / thunder
+  const precipProb = samplers.precipProb(ts);
+  const thunderProb = samplers.thunderProb(ts);
+  const weatherItems = flattenWeather(samplers.weather(ts));
+  const precipInWeather = weatherItems.some((w) => PRECIP_RE.test(w.weather));
+  const thunderInWeather = weatherItems.some((w) =>
+    THUNDER_RE.test(w.weather) || (w.attributes || []).some((a) => /T/.test(String(a))));
+
+  // Daylight
+  const sun = sunTimesForTs(ts);
+  const sunriseMs = sun.sunrise.getTime();
+  const sunsetMs = sun.sunset.getTime() + CONFIG.daylightExtensionMin * 60000;
+  const isDaylight = ts >= sunriseMs && ts <= sunsetMs;
+
+  const hasWindData = surfaceKt != null && dir != null;
+
+  // Conditions. When Open-Meteo data is available each altitude has its own wind
+  // direction; in the power-law fallback direction is held constant with height,
+  // so all three altitudes use the surface direction.
+  const c1 = hasWindData &&
+    vTgt >= CONFIG.windTargetMinKt && vTgt <= CONFIG.windTargetMaxKt &&
+    withinTolerance(dTgt, CONFIG.swCenterDeg, CONFIG.swToleranceDeg);
+  const c2 = hasWindData && surfaceKt < CONFIG.windSurfaceMaxKt;
+  const c3 = hasWindData &&
+    withinTolerance(dLow, CONFIG.swCenterDeg, CONFIG.swToleranceOuterDeg) &&
+    withinTolerance(dHigh, CONFIG.swCenterDeg, CONFIG.swToleranceOuterDeg);
+  const c4 = isDaylight;
+  const c5 = !(precipInWeather || (precipProb != null && precipProb >= CONFIG.maxPrecipProbPct));
+  const c6 = !(thunderInWeather || (thunderProb != null && thunderProb > CONFIG.maxThunderProbPct));
+  const c7 = (cloudBaseFt == null) || (cloudBaseFt >= CONFIG.minCloudBaseFt);
+
+  // Gust (condition 8): not flyable if the curated NWS forecast advertises gusts,
+  // or if Open-Meteo's model gusts reach the configured threshold.
+  const gustInfo = samplers.gust ? samplers.gust(ts) : null;
+  const gusty = !!(gustInfo && gustInfo.gusty);
+  const gustText = gustInfo && gustInfo.gustText ? gustInfo.gustText : null;
+  const omGustKt = samplers.omGusts ? samplers.omGusts(ts) : null;
+  const omGusty = omGustKt != null && !isNaN(omGustKt) && omGustKt >= CONFIG.omGustBlockKt;
+  const c8 = !CONFIG.gustBlocksFlight || (!gusty && !omGusty);
+
+  const conditions = [
+    { id: 1, name: `Wind @${CONFIG.altitudesFt.target}ft ${CONFIG.windTargetMinKt}-${CONFIG.windTargetMaxKt}kt from SW`, pass: c1, detail: vTgt == null ? 'no data' : `${Math.round(vTgt)}kt @ ${degToCompass(dTgt)}` },
+    { id: 2, name: 'Ground wind < 8kt', pass: c2, detail: surfaceKt == null ? 'no data' : `${Math.round(surfaceKt)}kt` },
+    { id: 3, name: `Wind @${CONFIG.altitudesFt.low}/${CONFIG.altitudesFt.high}ft aligned SW ±${CONFIG.swToleranceOuterDeg}°`, pass: c3, detail: dLow == null ? 'no data' : `${degToCompass(dLow)} / ${degToCompass(dHigh)}` },
+    { id: 4, name: 'Daylight (+30min)', pass: c4, detail: c4 ? 'daylight' : 'dark' },
+    { id: 5, name: 'No precipitation', pass: c5, detail: `PoP ${precipProb == null ? 'n/a' : precipProb + '%'}` },
+    { id: 6, name: 'No thunderstorms', pass: c6, detail: `T-prob ${thunderProb == null ? 'n/a' : thunderProb + '%'}` },
+    { id: 7, name: 'Cloud base ≥ 2500ft', pass: c7, detail: cloudBaseFt == null ? 'no ceiling' : `${Math.round(cloudBaseFt)}ft` },
+    { id: 8, name: 'No gusts', pass: c8, detail: gusty ? ('gusts ' + gustText) : (omGusty ? ('model gusts ' + Math.round(omGustKt) + 'kt') : 'none forecast') },
+  ];
+
+  const pass = conditions.every((c) => c.pass);
+  const failing = conditions.filter((c) => !c.pass).map((c) => c.name);
+
+  return {
+    ts, pass, failing,
+    surfaceKt, dir, dLow, dTgt, dHigh, vLow, vTgt, vHigh, aloftUsed,
+    cloudBaseFt, skyCover, precipProb, thunderProb,
+    gusty, gustText, omGusty, omGustKt,
+    sunriseMs, sunsetMs, conditions,
+  };
+}
+
+function buildTimeline(startTs, hours, samplers) {
+  const out = [];
+  for (let i = 0; i < hours; i++) {
+    out.push(evaluateHour(startTs + i * 3600000, samplers));
+  }
+  return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// Grouping contiguous flyable windows
+// ---------------------------------------------------------------------------
+function groupWindows(results) {
+  const windows = [];
+  let cur = null;
+  for (const r of results) {
+    if (r.pass) {
+      if (cur && r.ts === cur.endTs + 3600000) { cur.endTs = r.ts; }
+      else { cur = { startTs: r.ts, endTs: r.ts }; windows.push(cur); }
+    } else {
+      cur = null;
+    }
+  }
+  return windows;
+}
+
+// ---------------------------------------------------------------------------
+// Rendering (browser only)
+// ---------------------------------------------------------------------------
+function fmtTime(ts, tz) {
+  return new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ts));
+}
+function fmtDay(ts, tz) {
+  return new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'short', day: 'numeric' }).format(new Date(ts));
+}
+function localDateKey(ts, tz) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts));
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+function renderCriteria() {
+  const a = CONFIG.altitudesFt;
+  const items = [
+    `Wind at ${a.target} ft is ${CONFIG.windTargetMinKt}-${CONFIG.windTargetMaxKt} kt from the Southwest (±${CONFIG.swToleranceDeg}° of 225°)`,
+    `Ground-level wind is less than ${CONFIG.windSurfaceMaxKt} kt`,
+    `Wind at ${a.low} ft and ${a.high} ft (the levels below and above ${a.target} ft) is aligned Southwest (±${CONFIG.swToleranceOuterDeg}°)`,
+    `During daylight hours, up to ${CONFIG.daylightExtensionMin} minutes after sunset`,
+    `No precipitation (probability < ${CONFIG.maxPrecipProbPct}% and none in the forecast)`,
+    `No thunderstorms`,
+    `Cloud base is ${CONFIG.minCloudBaseFt} ft or higher (launch is at ~1800 ft)`,
+    Number.isFinite(CONFIG.omGustBlockKt)
+      ? `No gusts: NWS-advertised gusts, or Open-Meteo model gusts ≥ ${CONFIG.omGustBlockKt} kt, block a flight`
+      : 'No gusts anywhere in the forecast (NWS-advertised gusts block a flight)',
+  ];
+  document.getElementById('criteriaList').innerHTML =
+    items.map((t) => `<li>${esc(t)}</li>`).join('');
+  document.getElementById('methodNote').innerHTML =
+    `Winds at ${a.low}/${a.target}/${a.high} ft AGL come from the Open-Meteo pressure-level ` +
+    `forecast (925 hPa and 850 hPa winds, interpolated to altitude above the launch site at ` +
+    `~${CONFIG.launchElevFt} ft MSL); each altitude gets its own wind direction. If Open-Meteo ` +
+    `is unavailable, winds are <strong>estimated</strong> from the NWS surface wind using a ` +
+    `boundary-layer power-law profile (speed scales with height; direction is held constant, ` +
+    `so all altitude direction checks then use the surface direction). The power-law ` +
+    `exponent is tunable in the app's CONFIG (default ${CONFIG.powerLawAlpha}).`;
+}
+
+function renderSummary(windows, tz) {
+  const el = document.getElementById('summaryBody');
+  if (!windows.length) {
+    el.innerHTML = '<p class="muted">No time window in the next 3 days currently meets all paragliding criteria.</p>';
+    return;
+  }
+  el.innerHTML = '<ul class="window-list">' + windows.map((w) => {
+    const durH = (w.endTs - w.startTs) / 3600000 + 1;
+    return `<li><span class="win-time">${esc(fmtDay(w.startTs, tz))}, ${esc(fmtTime(w.startTs, tz))} – ` +
+      `${esc(fmtTime(w.endTs + 3600000, tz))}</span> ` +
+      `<span class="win-meta">(${durH} hr)</span></li>`;
+  }).join('') + '</ul>';
+}
+
+
+function renderDetails(results, tz) {
+  const el = document.getElementById('detailsBody');
+  const byDay = {};
+  for (const r of results) {
+    const key = localDateKey(r.ts, tz);
+    (byDay[key] = byDay[key] || []).push(r);
+  }
+  let html = '';
+  for (const key of Object.keys(byDay).sort()) {
+    const rows = byDay[key];
+    const passCount = rows.filter((r) => r.pass).length;
+    html += `<div class="day-block"><div class="day-title">${esc(fmtDay(rows[0].ts, tz))} ` +
+      `<span class="day-count">— ${passCount}/${rows.length} hours suitable</span></div>`;
+    html += `<table><thead><tr>
+      <th>Time</th><th>Result</th><th>SFC kt</th>
+      <th>${CONFIG.altitudesFt.low}ft kt/dir</th><th>${CONFIG.altitudesFt.target}ft kt/dir</th><th>${CONFIG.altitudesFt.high}ft kt/dir</th>
+      <th>Cloud ft</th><th>PoP%</th><th>T-storm%</th><th>Gust</th><th>Why not suitable</th></tr></thead><tbody>`;
+    for (const r of rows) {
+      const cls = r.pass ? 'pass' : 'fail';
+      const badge = r.pass ? '<span class="badge pass">FLY</span>' : '<span class="badge fail">no</span>';
+      const num = (v) => v == null ? '—' : String(Math.round(v));
+      const cell = (v, d) => `${num(v)}/${d == null ? '—' : degToCompass(d)}`;
+      const why = r.pass ? '' : esc(r.failing.join('; '));
+      html += `<tr class="${cls}">
+        <td class="time">${esc(fmtTime(r.ts, tz))}</td>
+        <td>${badge}</td>
+        <td>${num(r.surfaceKt)}</td>
+        <td>${cell(r.vLow, r.dLow)}</td>
+        <td>${cell(r.vTgt, r.dTgt)}</td>
+        <td>${cell(r.vHigh, r.dHigh)}</td>
+        <td>${r.cloudBaseFt == null ? '—' : Math.round(r.cloudBaseFt)}</td>
+        <td>${r.precipProb == null ? '—' : r.precipProb}</td>
+        <td>${r.thunderProb == null ? '—' : r.thunderProb}</td>
+        <td>${r.gusty ? esc(r.gustText || 'gusts') : (r.omGusty ? esc('model ' + Math.round(r.omGustKt) + 'kt') : '—')}</td>
+        <td class="reasons">${why}</td>
+      </tr>`;
+    }
+    html += '</tbody></table></div>';
+  }
+  el.innerHTML = html;
+}
+
+// ---------------------------------------------------------------------------
+// Init (browser)
+// ---------------------------------------------------------------------------
+async function init() {
+  const status = document.getElementById('status');
+  const btn = document.getElementById('refreshBtn');
+  const setStatus = (msg, isError) => { status.textContent = msg; status.className = 'status' + (isError ? ' error' : ''); };
+
+  renderCriteria();
+  btn.disabled = true;
+  setStatus('Loading forecast from NWS…');
+  try {
+    const now = Date.now();
+    const { samplers, tz, aloft } = await loadData();
+    const results = buildTimeline(now, CONFIG.forecastHours, samplers);
+    const windows = groupWindows(results);
+    renderSummary(windows, tz);
+    renderDetails(results, tz);
+    const updated = new Intl.DateTimeFormat('en-US', { timeZone: tz, dateStyle: 'medium', timeStyle: 'short' }).format(new Date());
+    setStatus('Updated ' + updated + ' (' + tz + ') — ' +
+      (aloft ? 'winds aloft from Open-Meteo (925/850 hPa interpolation).'
+             : 'winds aloft estimated from surface wind (power-law).'));
+  } catch (err) {
+    console.error(err);
+    setStatus('Failed to load forecast: ' + err.message, true);
+    document.getElementById('summaryBody').innerHTML =
+      '<p class="muted">Could not load data. The NWS API may be rate-limiting or temporarily unavailable — try Refresh again.</p>';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('refreshBtn').addEventListener('click', init);
+    init();
+  });
+} else {
+  // Node test harness exports
+  module.exports = {
+    CONFIG, ftToM, mToFt, kmhToKt, angleDiff, withinTolerance, powerLawWind, degToCompass,
+    interpLevelWind, makeOmSampler, buildAloft, buildOmGustSampler,
+    parseISODurationMs, makeSampler, makeGustSampler, flattenWeather, getSunTimes, sunTimesForTs,
+    fetchJson, loadData, evaluateHour, buildTimeline, groupWindows,
+  };
+}
+

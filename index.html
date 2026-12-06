@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Streaked Mountain Paragliding Forecast</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <h1>Streaked Mountain Paragliding Forecast</h1>
+    <p class="subtitle">
+      Launch site ~44.245, &minus;70.417 (Hebron / Buckfield, ME) &middot; launch elevation ~1800 ft
+    </p>
+    <div class="toolbar">
+      <button id="refreshBtn" type="button">Refresh forecast</button>
+      <span id="status" class="status" role="status">Loading…</span>
+    </div>
+  </header>
+
+  <main>
+    <section id="summary" class="card">
+      <h2>Flyable windows (next 3 days)</h2>
+      <div id="summaryBody"><p class="muted">Loading…</p></div>
+    </section>
+
+    <section id="legend" class="card">
+      <h2>Suitability criteria</h2>
+      <ul id="criteriaList" class="criteria"></ul>
+      <p class="muted note" id="methodNote"></p>
+    </section>
+
+    <section id="details" class="card">
+      <h2>Hourly breakdown</h2>
+      <div id="detailsBody"><p class="muted">Loading…</p></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      Data: <a href="https://www.weather.gov/documentation/services-web-api" target="_blank" rel="noopener">National Weather Service API</a>
+      (api.weather.gov) for surface wind, clouds, precipitation and gusts, plus
+      <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a>
+      (api.open-meteo.com) for winds aloft: hourly 925/850 hPa winds interpolated to
+      1000/2000/3000 ft above the launch site. If Open-Meteo is unavailable, winds aloft are
+      <em>estimated</em> from the surface wind using a boundary-layer power-law profile (an approximation).
+      This is an advisory tool, not a substitute for your own on-site assessment.
+    </p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+Streaked Mountain, between the Maine towns of Hebron and Buckfield, has difficult to predict weather with respect to Paragliding. 
+However, we paragliders have found that Streaked Mountain has ideal paragliding weather when the wind at 2000 feet is blowing 9-11 knots from the SouthWest, and the wind at 1000 feet and 3000 feet are also blowing from the SouthWest. 
+Write an app in Javascript, as a static website (no backend), that uses weather information from forecast.weather.gov (documentation here: https://www.weather.gov/documentation/services-web-api) for point location (44.245,-70.417) to predict when weather is suitable for paragliding at Streaked Mountain over the next 3 days.
+Conditions that are suitable:
+1. Wind at 2000 feet is 9-13 knots from the SouthWest (+/- 30 degrees)
+2. Wind at ground level is less than 8 knots
+3. Wind 1000 feet above and below 2000 feet from the SouthWest, plus or minus 45 degrees.
+4. Daylight hours +30 minutes after sunset (we can't fly at in the dark)
+5. No precipitation.
+6. No thunderstorms.
+7. Cloud base is 2500 feet or above (the launch site on the mountain is at 1800 feet, so we don't want to launch into the clouds if we get lift).
