@@ -53,5 +53,25 @@ t('N flow toward south', Math.abs(f2.x) < 1e-12 && Math.abs(f2.y + 1) < 1e-12);
 const f3 = a.windFlowVector(90); // from east blows west
 t('E flow toward west', Math.abs(f3.x + 1) < 1e-12 && Math.abs(f3.y) < 1e-12);
 
+// latLonToUtm: matches the UTM origin baked into terrain.js (44.245, -70.417)
+const u = a.latLonToUtm(44.245, -70.417);
+t('utm easting matches terrain.js siteE', Math.abs(u.e - 386861.5) < 1.0);
+t('utm northing matches terrain.js siteN', Math.abs(u.n - 4900061.3) < 1.0);
+
+// computeMarkers against the real LIDAR heightfield (terrain.js)
+global.window = {};
+require('./terrain.js');
+const realTerrain = global.window.TERRAIN_JSON;
+realTerrain.siteI = (realTerrain.siteE - realTerrain.x0) / realTerrain.cellM;
+realTerrain.siteJ = (realTerrain.siteN - realTerrain.y0) / realTerrain.cellM;
+const mk = a.computeMarkers(realTerrain);
+t('markers: launch NW of reference site', mk.launch.x < 0 && mk.launch.y > 0);
+t('markers: LZ far west of launch', mk.lz.x < mk.launch.x - 900);
+t('markers: glide distance ~966 m', Math.abs(mk.glideDistM - 966) < 25);
+t('markers: launch above LZ', mk.launch.z > mk.lz.z + 100);
+t('markers: glide ratio plausible (2..10)', mk.glideRatio > 2 && mk.glideRatio < 10);
+console.log('     (launch z=' + mk.launch.z.toFixed(1) + ' m, lz z=' + mk.lz.z.toFixed(1) +
+  ' m, dist=' + mk.glideDistM.toFixed(0) + ' m, glide=' + mk.glideRatio.toFixed(2) + ':1)');
+
 console.log(fails ? fails + ' FAILURES' : 'ALL PASS');
 process.exit(fails ? 1 : 0);

@@ -104,6 +104,10 @@ const CONFIG = {
   // 96.5% coverage (zMax 535.1 m ≈ the summit), so the real 3D view is back on.
   usePlaceholderPhoto: false,
   placeholderPhoto: 'assets/windy-mountain.jpg',
+
+  // Precise launch and landing points for the 3D view flags (lat/lon, WGS84).
+  launchPoint: { lat: 44.247046, lon: -70.420933 },  // LAUNCH, near the summit
+  lzPoint: { lat: 44.246848, lon: -70.433047 },      // LZ, at the bottom
 };
 
 // ---------------------------------------------------------------------------
@@ -693,6 +697,58 @@ function windFlowVector(fromDeg) {
   return { x: Math.sin(to), y: Math.cos(to) };
 }
 
+// Lat/lon (WGS84) to UTM zone 19N easting/northing in metres. Standard
+// transverse-Mercator series (Snyder); sub-metre accurate at this scale.
+// Mirrors latlon_to_utm() in build_terrain.py. Pure function.
+function latLonToUtm(lat, lon) {
+  const a = 6378137.0;
+  const f = 1.0 / 298.257222101;
+  const e2 = f * (2 - f);
+  const ep2 = e2 / (1 - e2);
+  const k0 = 0.9996;
+  const lon0 = -69.0 * Math.PI / 180; // UTM zone 19N central meridian
+  const latr = lat * Math.PI / 180;
+  const A = (lon * Math.PI / 180 - lon0) * Math.cos(latr);
+  const T = Math.tan(latr) ** 2;
+  const C = ep2 * Math.cos(latr) ** 2;
+  const N = a / Math.sqrt(1 - e2 * Math.sin(latr) ** 2);
+  const M = a * ((1 - e2 / 4 - 3 * e2 ** 2 / 64 - 5 * e2 ** 3 / 256) * latr
+    - (3 * e2 / 8 + 3 * e2 ** 2 / 32 + 45 * e2 ** 3 / 1024) * Math.sin(2 * latr)
+    + (15 * e2 ** 2 / 256 + 45 * e2 ** 3 / 1024) * Math.sin(4 * latr)
+    - (35 * e2 ** 3 / 3072) * Math.sin(6 * latr));
+  const easting = k0 * N * (A + (1 - T + C) * A ** 3 / 6
+    + (5 - 18 * T + T ** 2 + 72 * C - 58 * ep2) * A ** 5 / 120) + 500000.0;
+  const northing = k0 * (M + N * Math.tan(latr) * (A ** 2 / 2
+    + (5 - T + 9 * C + 4 * C ** 2) * A ** 4 / 24
+    + (61 - 58 * T + T ** 2 + 600 * C - 330 * ep2) * A ** 6 / 720));
+  return { e: easting, n: northing };
+}
+
+// World coords (metres east/north of the terrain's reference site) for a
+// lat/lon point. Pure function.
+function worldPointOf(terrain, lat, lon) {
+  const u = latLonToUtm(lat, lon);
+  return { x: u.e - terrain.siteE, y: u.n - terrain.siteN };
+}
+
+// Launch/LZ marker positions and the glide ratio needed to reach the LZ from
+// the launch: horizontal distance divided by the LIDAR altitude difference.
+// Pure function.
+function computeMarkers(terrain) {
+  const lp = worldPointOf(terrain, CONFIG.launchPoint.lat, CONFIG.launchPoint.lon);
+  const lz = worldPointOf(terrain, CONFIG.lzPoint.lat, CONFIG.lzPoint.lon);
+  const launchZ = sampleTerrain(terrain, lp.x, lp.y);
+  const lzZ = sampleTerrain(terrain, lz.x, lz.y);
+  const dist = Math.hypot(lz.x - lp.x, lz.y - lp.y);
+  const drop = launchZ - lzZ;
+  return {
+    launch: { x: lp.x, y: lp.y, z: launchZ, label: 'LAUNCH', color: '#ffb454' },
+    lz: { x: lz.x, y: lz.y, z: lzZ, label: 'LZ', color: '#7ee787' },
+    glideRatio: drop > 1 ? dist / drop : null,
+    glideDistM: dist,
+  };
+}
+
 // Load the locally-built heightfield from terrain.js, which a <script> tag in
 // index.html loads (this works even from file:// URLs, where fetch() of local
 // files is blocked by CORS).
@@ -726,6 +782,7 @@ function createTerrainView(canvas, infoEl) {
     windKt: 0, windFromDeg: null,
     layerFt: CONFIG.altitudesFt.target,
     particles: [], running: false,
+    markers: null,          // launch/LZ flags + glide ratio (set in init)
   };
 
   // The terrain is pre-rendered to an offscreen canvas and only redrawn when the
@@ -987,18 +1044,60 @@ function createTerrainView(canvas, infoEl) {
       }
     }
 
-    // Launch site marker.
-    const lp = projectPoint(0, 0, sampleTerrain(state.terrain, 0, 0), cam);
-    ctx.fillStyle = '#ffb454';
-    ctx.beginPath();
-    ctx.arc(lp.x, lp.y, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,180,84,0.55)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(lp.x, lp.y);
-    ctx.lineTo(lp.x, lp.y - 18);
-    ctx.stroke();
+    // Launch / LZ flags with the dotted glide path between them.
+    if (state.markers) {
+      const POLE = 26; // flag pole height in screen pixels
+      const mk = state.markers;
+      const lBase = projectPoint(mk.launch.x, mk.launch.y, mk.launch.z, cam);
+      const zBase = projectPoint(mk.lz.x, mk.lz.y, mk.lz.z, cam);
+      // Dotted glide path between the two flags.
+      ctx.save();
+      ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(lBase.x, lBase.y - POLE);
+      ctx.lineTo(zBase.x, zBase.y - POLE);
+      ctx.stroke();
+      ctx.restore();
+      // Glide ratio label at the midpoint of the path.
+      if (mk.glideRatio != null) {
+        const mx = (lBase.x + zBase.x) / 2;
+        const my = (lBase.y + zBase.y) / 2 - POLE;
+        const txt = 'Glide ' + mk.glideRatio.toFixed(1) + ' : 1';
+        ctx.font = 'bold 11px system-ui';
+        const w = ctx.measureText(txt).width;
+        ctx.fillStyle = 'rgba(10,14,20,0.7)';
+        ctx.fillRect(mx - w / 2 - 5, my - 21, w + 10, 16);
+        ctx.fillStyle = '#e6edf3';
+        ctx.textAlign = 'center';
+        ctx.fillText(txt, mx, my - 9);
+      }
+      // Flags drawn on top of the line.
+      for (const m of [mk.launch, mk.lz]) {
+        const base = projectPoint(m.x, m.y, m.z, cam);
+        ctx.strokeStyle = m.color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(base.x, base.y);
+        ctx.lineTo(base.x, base.y - POLE);
+        ctx.stroke();
+        ctx.fillStyle = m.color;
+        ctx.beginPath();
+        ctx.moveTo(base.x, base.y - POLE);
+        ctx.lineTo(base.x + 13, base.y - POLE + 5);
+        ctx.lineTo(base.x, base.y - POLE + 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = 'bold 11px system-ui';
+        ctx.textAlign = 'center';
+        const w = ctx.measureText(m.label).width;
+        ctx.fillStyle = 'rgba(10,14,20,0.65)';
+        ctx.fillRect(base.x - w / 2 - 4, base.y - POLE - 18, w + 8, 15);
+        ctx.fillStyle = m.color;
+        ctx.fillText(m.label, base.x, base.y - POLE - 7);
+      }
+    }
 
     // North arrow (top-right corner), oriented by the current yaw.
     const n0 = projectPoint(0, 0, 0, cam);
@@ -1052,6 +1151,7 @@ function createTerrainView(canvas, infoEl) {
     state,
     async init(terrain) {
       state.terrain = terrain;
+      state.markers = computeMarkers(terrain);
       renderTerrain();
       if (!state.running) {
         state.running = true;
@@ -1222,6 +1322,7 @@ if (typeof window !== 'undefined') {
     parseISODurationMs, makeSampler, makeGustSampler, flattenWeather, getSunTimes, sunTimesForTs,
     fetchJson, loadData, evaluateHour, buildTimeline, groupWindows,
     projectPoint, terrainColor, sampleTerrain, windFlowVector,
+    latLonToUtm, worldPointOf, computeMarkers,
   };
 }
 
