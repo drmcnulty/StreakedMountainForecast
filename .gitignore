@@ -1,0 +1,5 @@
+# Python bytecode from build_terrain.py
+__pycache__/
+
+# Downloaded USGS LIDAR tiles (~1.5 GB, build-time input only - never deploy)
+lidar_cache/
