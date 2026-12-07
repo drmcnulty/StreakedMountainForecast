@@ -97,3 +97,24 @@ tr:nth-child(even).fail td { background: var(--row-alt); }
 
 .site-footer { padding: 18px 24px 40px; color: var(--muted); font-size: 0.8rem; max-width: 1100px; margin: 0 auto; }
 .site-footer a { color: var(--accent); }
+
+/* 3D terrain view */
+.terrain-wrap { display: flex; flex-direction: column; gap: 10px; }
+#terrainCanvas {
+  width: 100%;
+  max-width: 880px;
+  aspect-ratio: 880 / 430;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  cursor: grab;
+  touch-action: none;
+}
+#terrainCanvas:active { cursor: grabbing; }
+.terrain-controls { display: flex; align-items: center; gap: 8px; }
+.terrain-controls button { background: var(--row); color: var(--text); border: 1px solid var(--card-border); }
+.terrain-controls button:hover { background: var(--card-border); filter: none; }
+.terrain-controls button.active { background: var(--accent); color: #04101f; border-color: var(--accent); }
+
+/* Selected hourly row */
+tr[data-ts] { cursor: pointer; }
+tr.selected td { outline: 2px solid var(--accent); outline-offset: -2px; }

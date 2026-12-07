@@ -45,6 +45,14 @@ const CONFIG = {
   // Wind altitudes, in feet ABOVE GROUND LEVEL (AGL).
   altitudesFt: { low: 1000, target: 2000, high: 3000 },
 
+  // The 3D view compresses how high the wind layers are drawn above the ground:
+  // the true AGL offsets (305/610/914 m) dwarf the ~315 m of local relief, so
+  // the arrows would float far above the mountain. Each layer is drawn at
+  // (layerFt / altitudesFt.high) * windLayerVisualFrac * (terrain elevation
+  // span) metres AGL, preserving the 1:2:3 ordering. Raise toward 1 for more
+  // physically-accurate spacing.
+  windLayerVisualFrac: 0.55,
+
   // Wind thresholds (knots).
   windTargetMinKt: 9,          // condition 1: wind at 2000 ft >= this
   windTargetMaxKt: 13,         // condition 1: wind at 2000 ft <= this
@@ -82,6 +90,20 @@ const CONFIG = {
   // Open-Meteo model gust threshold (knots): gusts at or above this block a flight.
   // Raise it if model gusts prove too trigger-happy; set to Infinity to disable.
   omGustBlockKt: 15,
+
+  // The LIDAR heightfield for the 3D terrain view is generated once from the
+  // USGS LAZ tiles listed in Streaked_LIDAR_data.csv by build_terrain.py, which
+  // writes it into terrain.js (a <script> tag loads it even from file:// URLs,
+  // where fetch() of local files is blocked by CORS).
+
+  // Placeholder for the 3D terrain view if terrain.js is missing or fails to
+  // load. Shows a public-domain photo of windswept mountain peaks with the
+  // forecast wind streaking across it, so the wind-layer buttons and hourly
+  // rows keep working.
+  // 2026-12-06: all 9 LIDAR tiles downloaded manually; terrain.js rebuilt at
+  // 96.5% coverage (zMax 535.1 m ≈ the summit), so the real 3D view is back on.
+  usePlaceholderPhoto: false,
+  placeholderPhoto: 'assets/windy-mountain.jpg',
 };
 
 // ---------------------------------------------------------------------------
@@ -592,7 +614,7 @@ function renderDetails(results, tz) {
       const num = (v) => v == null ? '—' : String(Math.round(v));
       const cell = (v, d) => `${num(v)}/${d == null ? '—' : degToCompass(d)}`;
       const why = r.pass ? '' : esc(r.failing.join('; '));
-      html += `<tr class="${cls}">
+      html += `<tr class="${cls}" data-ts="${r.ts}" title="Click to show this hour's wind on the 3D map">
         <td class="time">${esc(fmtTime(r.ts, tz))}</td>
         <td>${badge}</td>
         <td>${num(r.surfaceKt)}</td>
@@ -612,8 +634,509 @@ function renderDetails(results, tz) {
 }
 
 // ---------------------------------------------------------------------------
+// 3D terrain view (browser only)
+// ---------------------------------------------------------------------------
+// Pure Canvas 2D: a heightfield of the launch area (built once from USGS LIDAR
+// point clouds by build_terrain.py into terrain.js) rendered with a yaw/pitch
+// camera, hillshading and wind particles advected along the forecast wind.
+// No external libraries, so the static page stays dependency-free.
+//
+// The math helpers below are pure functions (no DOM) and are exported for the
+// Node test harness; createTerrainView/loadTerrain are browser-only.
+
+// Project a world point (x = east, y = north, z = up; metres relative to the
+// launch site) to screen space. The camera orbits the scene: yaw rotates about
+// the vertical axis, pitch tilts the view down, dist/p focal set the perspective.
+// zScale exaggerates relief so the mountain reads on screen. Pure function.
+function projectPoint(x, y, z, cam) {
+  const cosY = Math.cos(cam.yaw), sinY = Math.sin(cam.yaw);
+  const cosP = Math.cos(cam.pitch), sinP = Math.sin(cam.pitch);
+  const rx = x * cosY + y * sinY;
+  const ry = -x * sinY + y * cosY;
+  const zs = z * (cam.zScale || 1);
+  // View direction points north and downward: depth grows away from the camera,
+  // so a peak (higher z) is nearer than the valley beneath it.
+  const depth = ry * cosP - zs * sinP + cam.dist;
+  const up = ry * sinP + zs * cosP;
+  const s = cam.focal / Math.max(depth, cam.focal * 0.25);
+  return { x: cam.cx + rx * s, y: cam.cy - up * s, depth };
+}
+
+// Hillshaded terrain colour. t = altitude fraction 0..1 (low forest green to
+// high rocky grey-brown); shade = surface normal dot sun direction, 0..1.
+function terrainColor(t, shade) {
+  const k = 0.45 + 0.55 * Math.max(0, Math.min(1, shade));
+  const r = Math.round((36 + t * 100) * k);
+  const g = Math.round((74 + t * 58) * k);
+  const b = Math.round((44 + t * 66) * k);
+  return 'rgb(' + r + ',' + g + ',' + b + ')';
+}
+
+// Bilinear sample of the heightfield at world coords (x east, y north, metres
+// from the launch site). terrain needs n, cellM, z, siteI, siteJ. Pure function.
+function sampleTerrain(terrain, x, y) {
+  const n = terrain.n, cell = terrain.cellM, z = terrain.z;
+  const fi = Math.max(0, Math.min(n - 1.0001, terrain.siteI + x / cell));
+  const fj = Math.max(0, Math.min(n - 1.0001, terrain.siteJ + y / cell));
+  const i0 = Math.floor(fi), j0 = Math.floor(fj);
+  const tx = fi - i0, ty = fj - j0;
+  const i1 = Math.min(i0 + 1, n - 1), j1 = Math.min(j0 + 1, n - 1);
+  const a = z[j0 * n + i0], b = z[j0 * n + i1];
+  const c = z[j1 * n + i0], d = z[j1 * n + i1];
+  return a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + c * (1 - tx) * ty + d * tx * ty;
+}
+
+// Meteorological wind is the direction it blows FROM; particles travel toward
+// (from + 180). World x = east, y = north, bearing clockwise from north.
+function windFlowVector(fromDeg) {
+  const to = (fromDeg + 180) * Math.PI / 180;
+  return { x: Math.sin(to), y: Math.cos(to) };
+}
+
+// Load the locally-built heightfield from terrain.js, which a <script> tag in
+// index.html loads (this works even from file:// URLs, where fetch() of local
+// files is blocked by CORS).
+async function loadTerrain() {
+  const t = (typeof window !== 'undefined' && window.TERRAIN_JSON) || null;
+  if (!t || !Array.isArray(t.z) || t.z.length !== t.n * t.n) {
+    throw new Error('terrain data missing or malformed (run build_terrain.py to regenerate terrain.js)');
+  }
+  t.siteI = (t.siteE - t.x0) / t.cellM;  // launch site position in grid coords
+  t.siteJ = (t.siteN - t.y0) / t.cellM;
+  return t;
+}
+
+// Browser-only: the animated 3D terrain view.
+function createTerrainView(canvas, infoEl) {
+  const W = 880, H = 430;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const cam = {
+    yaw: -0.6, pitch: 0.62, dist: 7600, focal: 1050,
+    cx: W / 2, cy: H / 2 + 34, zScale: 2.2,
+  };
+  const state = {
+    terrain: null,
+    photo: null,           // placeholder image used while the LIDAR build is paused
+    photoWind: [],         // screen-space wind streaks for placeholder mode
+    windKt: 0, windFromDeg: null,
+    layerFt: CONFIG.altitudesFt.target,
+    particles: [], running: false,
+  };
+
+  // The terrain is pre-rendered to an offscreen canvas and only redrawn when the
+  // camera moves, so the animation loop never re-renders ~20k quads per frame.
+  const off = document.createElement('canvas');
+  off.width = W * dpr;
+  off.height = H * dpr;
+  const octx = off.getContext('2d');
+  octx.scale(dpr, dpr);
+
+  const RENDER_STEP = 2; // draw every 2nd grid cell: ~20k quads, smooth camera moves
+
+  function renderTerrain() {
+    const t = state.terrain;
+    if (!t) return;
+    octx.clearRect(0, 0, W, H);
+    const n = t.n, cell = t.cellM, z = t.z;
+    const x0w = -t.siteI * cell, y0w = -t.siteJ * cell; // world coords of grid corner
+    const m = Math.floor((n - 1) / RENDER_STEP) + 1;    // projected vertices per axis
+    const pts = new Array(m * m);
+    for (let jj = 0; jj < m; jj++) {
+      for (let ii = 0; ii < m; ii++) {
+        const gi = ii * RENDER_STEP, gj = jj * RENDER_STEP;
+        const p = projectPoint(x0w + gi * cell, y0w + gj * cell, z[gj * n + gi], cam);
+        p.z = z[gj * n + gi];
+        pts[jj * m + ii] = p;
+      }
+    }
+    // Painter's algorithm: collect quads, sort far-to-near, fill.
+    const quads = [];
+    const step = RENDER_STEP * cell;
+    for (let jj = 0; jj < m - 1; jj++) {
+      for (let ii = 0; ii < m - 1; ii++) {
+        const a = pts[jj * m + ii], b = pts[jj * m + ii + 1];
+        const c = pts[(jj + 1) * m + ii + 1], d = pts[(jj + 1) * m + ii];
+        quads.push({
+          a, b, c, d,
+          depth: (a.depth + b.depth + c.depth + d.depth) * 0.25,
+          z: (a.z + b.z + c.z + d.z) * 0.25,
+          dz1: b.z - a.z, dz2: d.z - a.z, // world-space edge slopes for the normal
+        });
+      }
+    }
+    quads.sort((q1, q2) => q2.depth - q1.depth);
+    // Sun from the NW, elevated: light direction (west, north, up).
+    const sl = Math.hypot(0.55, 0.55, 0.62);
+    const sun = { x: -0.55 / sl, y: 0.55 / sl, z: 0.62 / sl };
+    const zSpan = Math.max(1, t.zMax - t.zMin);
+    for (const q of quads) {
+      // Surface normal from the two edge vectors: (-dz1, -dz2, step), normalized.
+      const nl = Math.hypot(q.dz1, q.dz2, step) || 1;
+      const shade = (-q.dz1 * sun.x - q.dz2 * sun.y + step * sun.z) / nl;
+      octx.fillStyle = terrainColor((q.z - t.zMin) / zSpan, shade);
+      octx.beginPath();
+      octx.moveTo(q.a.x, q.a.y);
+      octx.lineTo(q.b.x, q.b.y);
+      octx.lineTo(q.c.x, q.c.y);
+      octx.lineTo(q.d.x, q.d.y);
+      octx.closePath();
+      octx.fill();
+    }
+  }
+
+  // Wind particles: seeded upwind of the tile, advected along the flow vector,
+  // glued to the terrain at the selected AGL layer, with fading trails.
+  // The displayed AGL offset is compressed relative to the terrain's relief so
+  // the arrows hug the mountain instead of floating two mountain-heights up
+  // (see CONFIG.windLayerVisualFrac). projectPoint applies zScale for display.
+  function aglVisualM() {
+    const t = state.terrain;
+    const span = t ? Math.max(50, t.zMax - t.zMin) : 300;
+    return (state.layerFt / CONFIG.altitudesFt.high) * span * CONFIG.windLayerVisualFrac;
+  }
+
+  // Particle count for the current wind speed (shared by the terrain and
+  // placeholder-photo views).
+  function windParticleCount() {
+    return Math.max(40, Math.min(250, Math.round(state.windKt * 5)));
+  }
+
+  function spawnParticle(scatter) {
+    const t = state.terrain;
+    const flow = windFlowVector(state.windFromDeg == null ? 225 : state.windFromDeg);
+    const span = t.n * t.cellM * 0.55;
+    const u = (Math.random() * 2 - 1) * span;
+    let x, y;
+    if (Math.abs(flow.x) >= Math.abs(flow.y)) {
+      x = -Math.sign(flow.x) * span * 1.15;
+      y = u;
+    } else {
+      y = -Math.sign(flow.y) * span * 1.15;
+      x = u;
+    }
+    if (scatter) {
+      // Randomize the start: sample a position uniformly over the tile
+      // instead of seeding at the upwind edge, so a freshly-filled
+      // population covers the terrain immediately instead of sweeping in
+      // as one coherent wave. Stays inside the respawn limit, so nothing
+      // is recycled on the first step.
+      const half = t.n * t.cellM * 0.5;
+      x = (Math.random() * 2 - 1) * half;
+      y = (Math.random() * 2 - 1) * half;
+    }
+    return { x, y, z: sampleTerrain(t, x, y) + aglVisualM(), trail: [] };
+  }
+
+  function stepParticles(dt) {
+    const t = state.terrain;
+    if (!t || state.windFromDeg == null || state.windKt <= 0) return;
+    const flow = windFlowVector(state.windFromDeg);
+    // Knots -> m/s, scaled up so the motion reads clearly on screen.
+    const speed = Math.max(45, state.windKt * 0.5144 * 22);
+    const limit = t.n * t.cellM * 0.72;
+    const want = windParticleCount();
+    while (state.particles.length < want) state.particles.push(spawnParticle(true));
+    if (state.particles.length > want) state.particles.length = want;
+    for (const p of state.particles) {
+      p.x += flow.x * speed * dt;
+      p.y += flow.y * speed * dt;
+      const target = sampleTerrain(t, p.x, p.y) + aglVisualM();
+      p.z += (target - p.z) * Math.min(1, dt * 4);
+      p.trail.push({ x: p.x, y: p.y, z: p.z });
+      if (p.trail.length > 16) p.trail.shift();
+      if (Math.abs(p.x) > limit || Math.abs(p.y) > limit) Object.assign(p, spawnParticle());
+    }
+  }
+
+  // Placeholder mode (used while the USGS LIDAR download is paused): draw the
+  // photo cover-fit, then flow forecast-wind streaks across it in screen space
+  // so the layer buttons and hourly rows keep working before real terrain is
+  // available. Meteorological wind is FROM-direction; on screen north is up, so
+  // the flow's y component is inverted.
+  function drawPhoto() {
+    const img = state.photo;
+    const scale = Math.max(W / img.width, H / img.height); // cover-fit, centered
+    const dw = img.width * scale, dh = img.height * scale;
+    ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    // Slight darkening so the streaks and caption stay readable.
+    ctx.fillStyle = 'rgba(13,24,38,0.25)';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function spawnPhotoWind(scatter) {
+    const flow = windFlowVector(state.windFromDeg == null ? 225 : state.windFromDeg);
+    const dx = flow.x, dy = -flow.y;
+    const margin = 60; // seed just off the upwind edge
+    const u = Math.random() * 2 - 1;
+    let x, y;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      x = dx >= 0 ? -margin : W + margin;
+      y = H / 2 + u * H * 0.6;
+    } else {
+      y = dy >= 0 ? -margin : H + margin;
+      x = W / 2 + u * W * 0.6;
+    }
+    if (scatter) {
+      // Randomize the start: uniform over the photo instead of entering as
+      // one wave from the upwind edge.
+      x = Math.random() * W;
+      y = Math.random() * H;
+    }
+    return { x, y, trail: [] };
+  }
+
+  function stepPhotoWind(dt) {
+    if (state.windFromDeg == null || state.windKt <= 0) { state.photoWind.length = 0; return; }
+    const flow = windFlowVector(state.windFromDeg);
+    const dx = flow.x, dy = -flow.y;
+    const speed = Math.max(40, state.windKt * 0.5144 * 9); // px/s, scaled to read on screen
+    const want = windParticleCount();
+    while (state.photoWind.length < want) state.photoWind.push(spawnPhotoWind(true));
+    if (state.photoWind.length > want) state.photoWind.length = want;
+    for (const p of state.photoWind) {
+      p.x += dx * speed * dt;
+      p.y += dy * speed * dt;
+      p.trail.push({ x: p.x, y: p.y });
+      if (p.trail.length > 16) p.trail.shift();
+      if (p.x < -80 || p.x > W + 80 || p.y < -80 || p.y > H + 80) Object.assign(p, spawnPhotoWind());
+    }
+  }
+
+  // Small oriented arrowhead marking a wind particle's head.
+  function drawArrowHead(x, y, ang, fill) {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.moveTo(x + Math.cos(ang) * 5.5, y + Math.sin(ang) * 5.5);
+    ctx.lineTo(x + Math.cos(ang + 2.6) * 4, y + Math.sin(ang + 2.6) * 4);
+    ctx.lineTo(x + Math.cos(ang - 2.6) * 4, y + Math.sin(ang - 2.6) * 4);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawPhotoWind() {
+    ctx.lineCap = 'round';
+    for (const p of state.photoWind) {
+      if (p.trail.length < 2) continue;
+      ctx.beginPath();
+      p.trail.forEach((tp, i) => {
+        if (i === 0) ctx.moveTo(tp.x, tp.y); else ctx.lineTo(tp.x, tp.y);
+      });
+      ctx.strokeStyle = 'rgba(120,200,255,0.55)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      const head = p.trail[p.trail.length - 1];
+      const prev = p.trail[p.trail.length - 2];
+      drawArrowHead(head.x, head.y, Math.atan2(head.y - prev.y, head.x - prev.x), 'rgba(190,235,255,0.8)');
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#0d1826');
+    sky.addColorStop(1, '#182a3e');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+    if (state.photo && !state.terrain) {
+      drawPhoto();
+      drawPhotoWind();
+      ctx.fillStyle = 'rgba(230,237,243,0.85)';
+      ctx.font = '12px system-ui';
+      ctx.textAlign = 'left';
+      ctx.fillText('Placeholder photo: windswept peaks (NPS, public domain) — 3D LIDAR terrain pending', 12, H - 12);
+      return;
+    }
+    if (!state.terrain) {
+      ctx.fillStyle = '#8b98a9';
+      ctx.font = '14px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('Loading terrain…', W / 2, H / 2);
+      return;
+    }
+    ctx.drawImage(off, 0, 0, W, H);
+
+    // Wind trails, far-to-near so nearer particles draw on top.
+    if (state.windFromDeg != null && state.windKt > 0) {
+      const ps = state.particles.slice().sort((p1, p2) =>
+        projectPoint(p2.x, p2.y, p2.z, cam).depth - projectPoint(p1.x, p1.y, p1.z, cam).depth);
+      ctx.lineCap = 'round';
+      for (const p of ps) {
+        if (p.trail.length < 2) continue;
+        ctx.beginPath();
+        p.trail.forEach((tp, i) => {
+          const s = projectPoint(tp.x, tp.y, tp.z, cam);
+          if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+        });
+        const head = projectPoint(p.x, p.y, p.z, cam);
+        const alpha = Math.max(0.15, Math.min(0.85, 1.1 - head.depth / 12000));
+        ctx.strokeStyle = 'rgba(120,200,255,' + alpha.toFixed(2) + ')';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        // Arrowhead oriented along the trail direction.
+        const prev = p.trail.length > 1
+          ? projectPoint(p.trail[p.trail.length - 2].x, p.trail[p.trail.length - 2].y,
+                         p.trail[p.trail.length - 2].z, cam)
+          : { x: head.x - 1, y: head.y };
+        drawArrowHead(head.x, head.y, Math.atan2(head.y - prev.y, head.x - prev.x),
+          'rgba(190,235,255,' + Math.min(1, alpha + 0.25).toFixed(2) + ')');
+      }
+    }
+
+    // Launch site marker.
+    const lp = projectPoint(0, 0, sampleTerrain(state.terrain, 0, 0), cam);
+    ctx.fillStyle = '#ffb454';
+    ctx.beginPath();
+    ctx.arc(lp.x, lp.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,180,84,0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(lp.x, lp.y);
+    ctx.lineTo(lp.x, lp.y - 18);
+    ctx.stroke();
+
+    // North arrow (top-right corner), oriented by the current yaw.
+    const n0 = projectPoint(0, 0, 0, cam);
+    const n1 = projectPoint(0, 300, 0, cam);
+    const ang = Math.atan2(n1.y - n0.y, n1.x - n0.x);
+    const ax = W - 40, ay = 36;
+    ctx.strokeStyle = 'rgba(230,237,243,0.75)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(ax - Math.cos(ang) * 14, ay - Math.sin(ang) * 14);
+    ctx.lineTo(ax + Math.cos(ang) * 14, ay + Math.sin(ang) * 14);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(230,237,243,0.85)';
+    ctx.font = 'bold 11px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('N', ax + Math.cos(ang) * 24, ay + Math.sin(ang) * 24 + 4);
+  }
+
+  let last = 0;
+  function frame(now) {
+    if (!state.running) return;
+    const dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016;
+    last = now;
+    stepParticles(dt);
+    if (state.photo && !state.terrain) stepPhotoWind(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // Drag to orbit, wheel to zoom. Terrain re-renders on camera change only.
+  let dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    cam.yaw += (e.clientX - lastX) * 0.008;
+    cam.pitch = Math.max(0.15, Math.min(1.3, cam.pitch + (e.clientY - lastY) * 0.005));
+    lastX = e.clientX; lastY = e.clientY;
+    renderTerrain();
+  });
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    cam.dist = Math.max(4200, Math.min(20000, cam.dist + e.deltaY * 4));
+    renderTerrain();
+  }, { passive: false });
+
+  return {
+    state,
+    async init(terrain) {
+      state.terrain = terrain;
+      renderTerrain();
+      if (!state.running) {
+        state.running = true;
+        last = 0;
+        requestAnimationFrame(frame);
+      }
+    },
+    // Placeholder mode: load a photo and animate it instead of the heightfield
+    // (used while the USGS LIDAR download is paused). Resolves once the image
+    // is on screen; rejects if the image fails to load.
+    initPlaceholder(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          state.photo = img;
+          if (!state.running) {
+            state.running = true;
+            last = 0;
+            requestAnimationFrame(frame);
+          }
+          resolve();
+        };
+        img.onerror = () => reject(new Error('placeholder photo failed to load: ' + src));
+        img.src = src;
+      });
+    },
+    // Called when the user clicks an hourly row: update the visualised wind.
+    setWind(knots, fromDeg, layerFt, label) {
+      state.windKt = (knots == null || isNaN(knots)) ? 0 : knots;
+      state.windFromDeg = (fromDeg == null || isNaN(fromDeg)) ? null : fromDeg;
+      if (layerFt) state.layerFt = layerFt;
+      state.particles.length = 0;
+      if (infoEl) {
+        const windTxt = (state.windKt > 0 && state.windFromDeg != null)
+          ? Math.round(state.windKt) + ' kt from ' + degToCompass(state.windFromDeg) +
+            ' (' + Math.round(state.windFromDeg) + '°) at ' + state.layerFt + ' ft AGL'
+          : 'no wind data for this hour';
+        infoEl.textContent = (label ? label + ' — ' : '') + windTxt;
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Init (browser)
 // ---------------------------------------------------------------------------
+// 3D terrain view state (set up once in init(); row clicks / layer buttons update it).
+let terrainView = null;
+let selectedResult = null;
+let timelineResults = [];
+
+// Pick the wind row to show in the 3D view for the selected hour: the chosen
+// layer (1000/2000/3000 ft buttons) when its data exists, else the target layer.
+function windForLayer(r, layerFt) {
+  const a = CONFIG.altitudesFt;
+  if (layerFt === a.low) return { kt: r.vLow, dir: r.dLow };
+  if (layerFt === a.high) return { kt: r.vHigh, dir: r.dHigh };
+  return { kt: r.vTgt, dir: r.dTgt };
+}
+
+function updateTerrainWind(layerFt) {
+  if (!terrainView) return;
+  if (selectedResult) {
+    const w = windForLayer(selectedResult, layerFt);
+    const label = fmtTime(selectedResult.ts, lastTz) + (selectedResult.pass ? ' (FLY)' : '');
+    terrainView.setWind(w.kt, w.dir, layerFt, label);
+  } else {
+    terrainView.setWind(0, null, layerFt, null);
+  }
+}
+
+function selectHourRow(tr) {
+  const ts = Number(tr.dataset.ts);
+  if (isNaN(ts)) return;
+  const r = timelineResults.find((x) => x.ts === ts);
+  if (!r) return;
+  selectedResult = r;
+  document.querySelectorAll('#detailsBody tr.selected').forEach((el) => el.classList.remove('selected'));
+  tr.classList.add('selected');
+  const layerBtn = document.querySelector('.layer-btn.active');
+  updateTerrainWind(layerBtn ? Number(layerBtn.dataset.ft) : CONFIG.altitudesFt.target);
+}
+
+let lastTz = 'America/New_York';
+
 async function init() {
   const status = document.getElementById('status');
   const btn = document.getElementById('refreshBtn');
@@ -625,10 +1148,21 @@ async function init() {
   try {
     const now = Date.now();
     const { samplers, tz, aloft } = await loadData();
+    lastTz = tz;
     const results = buildTimeline(now, CONFIG.forecastHours, samplers);
+    timelineResults = results;
     const windows = groupWindows(results);
     renderSummary(windows, tz);
     renderDetails(results, tz);
+    // Clicking an hourly row shows that hour's wind in the 3D terrain view.
+    document.getElementById('detailsBody').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-ts]');
+      if (tr) selectHourRow(tr);
+    });
+    // Preselect the first hourly row so the 3D view is live on load, showing
+    // that hour's wind at the active layer (2000 ft by default).
+    const firstRow = document.querySelector('#detailsBody tr[data-ts]');
+    if (firstRow) selectHourRow(firstRow);
     const updated = new Intl.DateTimeFormat('en-US', { timeZone: tz, dateStyle: 'medium', timeStyle: 'short' }).format(new Date());
     setStatus('Updated ' + updated + ' (' + tz + ') — ' +
       (aloft ? 'winds aloft from Open-Meteo (925/850 hPa interpolation).'
@@ -646,6 +1180,38 @@ async function init() {
 if (typeof window !== 'undefined') {
   document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('refreshBtn').addEventListener('click', init);
+    // 3D terrain view: local LIDAR heightfield; failure degrades to a message only.
+    // While CONFIG.usePlaceholderPhoto is true (USGS LIDAR download paused), show
+    // a photo of a windy mountain with the forecast wind over it instead.
+    const canvas = document.getElementById('terrainCanvas');
+    const infoEl = document.getElementById('terrainInfo');
+    if (canvas) {
+      terrainView = createTerrainView(canvas, infoEl);
+      const showPlaceholder = (why) => {
+        terrainView.initPlaceholder(CONFIG.placeholderPhoto)
+          .catch((e) => console.warn('Placeholder photo failed:', e.message));
+        if (infoEl) infoEl.textContent = 'Showing a placeholder photo because the terrain data is unavailable' +
+          (why ? ' (' + why + ')' : '') +
+          '. Re-run build_terrain.py to regenerate terrain.js from the LIDAR tiles.';
+      };
+      if (CONFIG.usePlaceholderPhoto) {
+        showPlaceholder('USGS rate-limited');
+      } else {
+        loadTerrain()
+          .then((t) => terrainView.init(t))
+          .catch((e) => {
+            console.warn('Terrain load failed:', e.message);
+            showPlaceholder(e.message);
+          });
+      }
+      document.querySelectorAll('.layer-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.layer-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          updateTerrainWind(Number(btn.dataset.ft));
+        });
+      });
+    }
     init();
   });
 } else {
@@ -655,6 +1221,7 @@ if (typeof window !== 'undefined') {
     interpLevelWind, makeOmSampler, buildAloft, buildOmGustSampler,
     parseISODurationMs, makeSampler, makeGustSampler, flattenWeather, getSunTimes, sunTimesForTs,
     fetchJson, loadData, evaluateHour, buildTimeline, groupWindows,
+    projectPoint, terrainColor, sampleTerrain, windFlowVector,
   };
 }
 

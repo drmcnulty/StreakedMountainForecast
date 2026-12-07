@@ -1,0 +1,9 @@
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ385897.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ385899.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ387899.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCK385900.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_Western_ME_LiDAR_2016_B16/ME_Western_2016/LAZ/USGS_LPC_ME_Western_ME_LiDAR_2016_B16_19TCK387900.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ384897.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ384899.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCJ387897.laz
+https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/ME_WesternMtns_B24/ME_WesternMtns_1_B24/LAZ/USGS_LPC_ME_WesternMtns_B24_19TCK384900.laz
