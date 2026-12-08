@@ -580,7 +580,7 @@ function renderCriteria() {
     `exponent is tunable in the app's CONFIG (default ${CONFIG.powerLawAlpha}).`;
 }
 
-function renderSummary(windows, tz) {
+function renderSummary(windows, results, tz) {
   const el = document.getElementById('summaryBody');
   if (!windows.length) {
     el.innerHTML = '<p class="muted">No time window in the next 3 days currently meets all paragliding criteria.</p>';
@@ -588,9 +588,18 @@ function renderSummary(windows, tz) {
   }
   el.innerHTML = '<ul class="window-list">' + windows.map((w) => {
     const durH = (w.endTs - w.startTs) / 3600000 + 1;
-    return `<li><span class="win-time">${esc(fmtDay(w.startTs, tz))}, ${esc(fmtTime(w.startTs, tz))} – ` +
+    // One clickable row per hour in the window: clicking it selects that hour
+    // exactly as if the matching Hourly breakdown row had been clicked.
+    const hours = results.filter((r) => r.ts >= w.startTs && r.ts <= w.endTs);
+    const hourRows = hours.map((r) =>
+      `<li class="win-hour" data-ts="${r.ts}" title="Click to show this hour's wind on the 3D map">` +
+      `<span class="win-hour-time">${esc(fmtTime(r.ts, tz))}</span> ` +
+      `<span class="badge pass">FLY</span></li>`).join('');
+    return `<li><div class="win-header">` +
+      `<span class="win-time">${esc(fmtDay(w.startTs, tz))}, ${esc(fmtTime(w.startTs, tz))} – ` +
       `${esc(fmtTime(w.endTs + 3600000, tz))}</span> ` +
-      `<span class="win-meta">(${durH} hr)</span></li>`;
+      `<span class="win-meta">(${durH} hr)</span></div>` +
+      `<ul class="window-hours">${hourRows}</ul></li>`;
   }).join('') + '</ul>';
 }
 
@@ -1223,14 +1232,16 @@ function updateTerrainWind(layerFt) {
   }
 }
 
-function selectHourRow(tr) {
-  const ts = Number(tr.dataset.ts);
+// Select an hour from either the Flyable windows list or the Hourly breakdown
+// table: every element tagged with that hour's data-ts is highlighted, and the
+// 3D view shows that hour's wind at the active layer.
+function selectHourByTs(ts) {
   if (isNaN(ts)) return;
   const r = timelineResults.find((x) => x.ts === ts);
   if (!r) return;
   selectedResult = r;
-  document.querySelectorAll('#detailsBody tr.selected').forEach((el) => el.classList.remove('selected'));
-  tr.classList.add('selected');
+  document.querySelectorAll('[data-ts].selected').forEach((el) => el.classList.remove('selected'));
+  document.querySelectorAll('[data-ts="' + ts + '"]').forEach((el) => el.classList.add('selected'));
   const layerBtn = document.querySelector('.layer-btn.active');
   updateTerrainWind(layerBtn ? Number(layerBtn.dataset.ft) : CONFIG.altitudesFt.target);
 }
@@ -1252,17 +1263,23 @@ async function init() {
     const results = buildTimeline(now, CONFIG.forecastHours, samplers);
     timelineResults = results;
     const windows = groupWindows(results);
-    renderSummary(windows, tz);
+    renderSummary(windows, results, tz);
     renderDetails(results, tz);
-    // Clicking an hourly row shows that hour's wind in the 3D terrain view.
+    // Clicking an hour row (in either section) shows that hour's wind in the
+    // 3D terrain view, exactly as if the matching Hourly breakdown row had
+    // been clicked.
     document.getElementById('detailsBody').addEventListener('click', (e) => {
       const tr = e.target.closest('tr[data-ts]');
-      if (tr) selectHourRow(tr);
+      if (tr) selectHourByTs(Number(tr.dataset.ts));
+    });
+    document.getElementById('summaryBody').addEventListener('click', (e) => {
+      const li = e.target.closest('li[data-ts]');
+      if (li) selectHourByTs(Number(li.dataset.ts));
     });
     // Preselect the first hourly row so the 3D view is live on load, showing
     // that hour's wind at the active layer (2000 ft by default).
     const firstRow = document.querySelector('#detailsBody tr[data-ts]');
-    if (firstRow) selectHourRow(firstRow);
+    if (firstRow) selectHourByTs(Number(firstRow.dataset.ts));
     const updated = new Intl.DateTimeFormat('en-US', { timeZone: tz, dateStyle: 'medium', timeStyle: 'short' }).format(new Date());
     setStatus('Updated ' + updated + ' (' + tz + ') — ' +
       (aloft ? 'winds aloft from Open-Meteo (925/850 hPa interpolation).'
